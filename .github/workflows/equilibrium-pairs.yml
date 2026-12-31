@@ -1,0 +1,274 @@
+name: Compare reversible reaction pairs and contribution plots
+on:
+  push:
+    branches: ['verify/equilibrium-positions-6d45845']
+permissions:
+  contents: read
+env:
+  MPLBACKEND: Agg
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  PYTHONHASHSEED: '0'
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  check:
+    if: github.repository == 'star-explosion/chempy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.12'
+            task: suite
+          - python: '3.13'
+            task: suite
+          - python: '3.13'
+            task: compare
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 21223c72e91831254ebc04bc16df49e6f527bc6f
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify revisions and set up lint tools
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 21223c72e91831254ebc04bc16df49e6f527bc6f
+          test "$(git rev-parse HEAD^)" = 6d45845a04f9888534cdd65bc1a6acd3dcee869e
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          git worktree add --detach ../reference HEAD^
+          python -VV
+          grep -m1 'model name' /proc/cpuinfo
+          python -m pip install --disable-pip-version-check pytest flake8 black "pulp[cbc]" codespell bandit
+      - name: Check changed files and project lint
+        if: matrix.task == 'suite'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast, black, difflib
+          from pathlib import Path
+          for path, name in [('chempy/reactionsystem.py','identify_equilibria'),('chempy/tests/test_reactionsystem.py','test_identify_equilibria_first_reverse_match')]:
+              def target(s):
+                  f = next(f for f in ast.walk(ast.parse(s)) if isinstance(f,ast.FunctionDef) and f.name==name)
+                  return s.splitlines()[f.lineno-1:f.end_lineno]
+              versions=[]
+              for root in (Path('../reference'), Path('.')):
+                  text=(root/path).read_text()
+                  formatted=black.format_str(text,mode=black.Mode())
+                  print('BLACK',root,path,text==formatted)
+                  diff=[l for l in difflib.unified_diff(text.splitlines(),formatted.splitlines(),n=0) if not l.startswith('@@')]
+                  print('\n'.join(diff[:20]))
+                  versions.append(diff)
+              assert target(text)==target(formatted)
+              assert versions[0]==versions[1]
+              print('BLACK no additional diff',path)
+          PY
+          bandit --recursive --skip B101,B102,B110,B112,B307,B404,B603,B607 .
+          codespell --ignore-words-list="ans,claus,fith,nam,nd,ond,serie,te"
+          flake8 . --count --max-complexity=66 --max-line-length=129 --show-source --statistics
+      - name: Install project after linting
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check .
+          python -m pip freeze
+          python -c "import chempy; print(chempy.__file__)"
+          (cd ../reference && python -c "import chempy; print(chempy.__file__)")
+      - name: Verify the expanded tests on both implementations
+        run: |
+          set -euo pipefail
+          python -m pytest -q chempy/tests/test_reactionsystem.py --tb=short
+          cp chempy/tests/test_reactionsystem.py ../reference/chempy/tests/test_reactionsystem.py
+          (cd ../reference && python -m pytest -q chempy/tests/test_reactionsystem.py --tb=short)
+          git -C ../reference restore --source=HEAD -- chempy/tests/test_reactionsystem.py
+      - name: Run suites on both revisions with and without doctests
+        if: matrix.task == 'suite'
+        run: |
+          set -euo pipefail
+          failed=0
+          for d in ../reference . ; do
+            echo "SUITE $d"
+            (cd "$d" && python -m pytest -q --tb=short .) || failed=1
+            (cd "$d" && python -m pytest -q --doctest-modules --tb=short .) || failed=1
+          done
+          exit "$failed"
+      - name: Compare first following pairs, including inactive and non-hashable coefficients
+        if: matrix.task == 'compare'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 89cc2098b83ccc9b19bd253623fa4276cc73b8c6
+          test "$(git rev-parse FETCH_HEAD)" = 89cc2098b83ccc9b19bd253623fa4276cc73b8c6
+          git show FETCH_HEAD:chempy/reactionsystem.py > ../stored_coefficients.py
+          python -u - <<'PY'
+          import ast, gc, importlib.util, itertools, json, random, statistics, time, tracemalloc
+          from pathlib import Path
+          from collections import OrderedDict
+          from fractions import Fraction
+          import numpy as np
+          import matplotlib.pyplot as plt
+          from chempy import Reaction, ReactionSystem, Substance
+          from chempy.kinetics.analysis import _combine_rxns_to_eq, plot_reaction_contributions
+          import chempy.reactionsystem as cur
+          
+          src = Path.cwd().parent/'reference/chempy/reactionsystem.py'
+          spec = importlib.util.spec_from_file_location('chempy._reference_system',src)
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          old, new = mod.ReactionSystem, ReactionSystem
+          mem=importlib.util.spec_from_file_location('chempy._stored_coefficients',src.parents[2]/'stored_coefficients.py')
+          mm=importlib.util.module_from_spec(mem)
+          mem.loader.exec_module(mm)
+          stored=mm.ReactionSystem
+          assert Path(cur.__file__).resolve() == Path('chempy/reactionsystem.py').resolve()
+          print('SOURCE',src,cur.__file__)
+          def check(rxns, substances=None):
+              a = old(rxns,substances,checks=())
+              b = new(rxns,substances,checks=())
+              first = a.identify_equilibria()
+              assert first == b.identify_equilibria()
+              b.rxns.reverse()
+              a.rxns.reverse()
+              assert a.identify_equilibria() == b.identify_equilibria()
+              return first
+          
+          # Products with equal support but different coefficients, spectators,
+          # reverse duplicates, zero terms, identical sides and inactive sums.
+          def r(a,b,c=None,d=None):
+              return Reaction(a,b,1.0,c,d,checks=())
+          x, y, z = {'A':1}, {'B':1}, {'A':2}
+          bank = [r(x,y),r(y,x),r(z,y),r(y,z),r(x,y,x),r(y,x,None,x),r(x,x),r({},{}),r({'A':1,'C':0},y)]
+          n=0
+          for k in range(5):
+              for seq in itertools.product(bank,repeat=k):
+                  check(seq)
+                  n+=1
+          print('EXHAUSTIVE',n,'inputs in both orders')
+          rng=random.Random(2751)
+          class UnhashableInt(int):
+              __hash__=None
+              def __add__(self,other):return UnhashableInt(int(self)+other)
+              __radd__=__add__
+          for unit in [UnhashableInt(2),np.array([2]),Fraction(1,2),np.int64(3),0.0]:
+              u={'A':unit}
+              assert check([r(u,y),r(y,u),r(u,y)]) == [(0,1),(1,2)]
+          for case in range(320):
+              keys=list('ABCDEFGH')
+              rng.shuffle(keys)
+              def side():
+                  return {s:rng.choice([-1,0,1,1,2,3]) for s in rng.sample(keys,rng.randrange(4))}
+              seq=[]
+              for j in range(rng.randrange(1,15)):
+                  a,b,c,d=(side() for _ in range(4))
+                  seq.append(r(a,b,c,d))
+                  if j%2==0:seq.extend([r(b,a,d,c)]*2)
+              rng.shuffle(seq)
+              check(seq,OrderedDict((s,Substance(s))for s in keys[:rng.randrange(1,9)]))
+          print('MATCH mixed 320; control types 5; empty, missing substances, cancellations and duplicates')
+          
+          notebook=json.loads(Path('examples/aqueous_radiolysis.ipynb').read_text())
+          assignment=ast.parse(''.join(notebook['cells'][2]['source'])).body[0]
+          _species,_reactions=ast.literal_eval(assignment.value)
+          # These three cells are taken verbatim from the pinned example.
+          species = [Substance.from_formula(s) for s in _species]
+          reactions = [
+              Reaction({_species[k]: v for k, v in reac.items()},
+                       {_species[k]: v for k, v in prod.items()}, param,
+                       {_species[k]: v for k, v in inact_reac.items()})
+              for reac, prod, param, inact_reac in _reactions
+          ]
+          # radiolytic yields for gamma radiolysis of neat water
+          C_H2O = 55.5
+          YIELD_CONV = 1.0364e-07 # mol * eV / (J * molecules)
+          prod_rxns = [
+              Reaction({'H2O': 1}, {'H+': 1,  'OH-': 1},            0.5  * YIELD_CONV / C_H2O),
+              Reaction({'H2O': 1}, {'H+': 1, 'e-(aq)': 1, 'OH': 1}, 2.6  * YIELD_CONV / C_H2O),
+              Reaction({'H2O': 1}, {'H':  2, 'H2O2': 1},            0.66 * YIELD_CONV / C_H2O, {'H2O': 1}),
+              Reaction({'H2O': 1}, {'H2': 1, 'H2O2': 1},            0.74 * YIELD_CONV / C_H2O, {'H2O': 1}),
+              Reaction({'H2O': 1}, {'H2': 1,   'OH': 2},            0.1  * YIELD_CONV / C_H2O, {'H2O': 1}),
+              Reaction({'H2O': 1}, {'H2': 3,  'HO2': 2},            0.04 * YIELD_CONV / C_H2O, {'H2O': 3}),
+          ]
+          # The productions reactions have hardcoded rates corresponding to 1 Gy/s
+          rsys = ReactionSystem(prod_rxns + reactions, species)
+          rsys
+          rxns=rsys.rxns
+          a=old(rxns,species)
+          b=new(rxns,species)
+          pairs=a.identify_equilibria()
+          assert pairs==b.identify_equilibria() and len(pairs)>0
+          assert _combine_rxns_to_eq(a)==_combine_rxns_to_eq(b)
+          print('NOTEBOOK',len(rxns),len(species),len(pairs),pairs)
+          
+          def measured(name, fn, loops=1, n=16):
+              for _ in range(2):
+                  for obj in (a,b):fn(obj)
+              vals=[[],[]]
+              for iteration in range(n):
+                  for k in ([1,0] if iteration%2 else [0,1]):
+                      obj=(a,b)[k]
+                      gc.collect()
+                      t=time.perf_counter_ns()
+                      for _ in range(loops):fn(obj)
+                      vals[k].append((time.perf_counter_ns()-t)*1e-6/loops)
+              u,v=vals
+              print('RAW',name,loops,json.dumps(vals))
+              print('TIME_MS',name,n,statistics.median(u),statistics.median(v),statistics.median((1-y/x)*100 for x,y in zip(u,v)),sum(y<x for x,y in zip(u,v)))
+          def peak(label):
+              vals=[]
+              c=stored(a.rxns,a.substances,checks=())
+              assert c.identify_equilibria()==a.identify_equilibria()==b.identify_equilibria()
+              for obj in (a,b,c):
+                  gc.collect()
+                  tracemalloc.start()
+                  got=obj.identify_equilibria()
+                  vals.append(tracemalloc.get_traced_memory()[1])
+                  tracemalloc.stop()
+              print('PEAK_ALLOC_BYTES',label,vals,'reference, index, stored coefficients')
+          measured('notebook_pairs',lambda obj:obj.identify_equilibria(),loops=6)
+          measured('notebook_combine',_combine_rxns_to_eq,loops=4)
+          peak('notebook')
+          
+          # Same water-radiolysis network, with fixed synthetic rates to isolate the plotting API.
+          t=np.geomspace(1.e-12,1.e2,100)
+          y=np.ones((t.size,len(species)))
+          rates=np.random.default_rng(760).uniform(0.1,2.0,(t.size,len(rxns)))
+          def plot(obj):
+              fig,axes=plt.subplots(3,figsize=(6,5))
+              plot_reaction_contributions((t,y,{}),obj,lambda *_:rates,substance_keys=['H2O2','HO2','H2'],axes=axes,combine_equilibria=True,total=True)
+              plt.close(fig)
+              return fig
+          f0,f1=plot(a),plot(b)
+          assert len(f0.axes)==len(f1.axes)==3
+          for ax0,ax1 in zip(f0.axes,f1.axes):
+              assert len(ax0.lines)==len(ax1.lines)>0
+              for v0,v1 in zip(ax0.lines,ax1.lines):
+                  assert v0.get_label()==v1.get_label()
+                  np.testing.assert_array_equal(v0.get_xydata(),v1.get_xydata())
+          from matplotlib.backends.backend_agg import FigureCanvasAgg
+          FigureCanvasAgg(f0).draw();FigureCanvasAgg(f1).draw()
+          np.testing.assert_array_equal(np.asarray(f0.canvas.buffer_rgba()),np.asarray(f1.canvas.buffer_rgba()))
+          print('PLOT exact series, labels, and pixels',sum(len(ax.lines)for ax in f0.axes))
+          measured('notebook_plot_fixed_rates_no_render',plot,n=16)
+          
+          for case in ['empty','small','same_species','dense','unmatched_reverses','chain']:
+              if case=='empty':seq=[]
+              if case=='small':seq=bank[:4]
+              if case=='same_species':seq=[r({'A':i+1},{'B':1}) for i in range(120)]
+              if case=='dense':
+                  seq=[r({str(k):j+1 for k in range(80)},{str(k):1 for k in range(80)})for j in range(48)]
+              if case=='unmatched_reverses':
+                  seq=[r({'A':i+1},{'B':1}) for i in range(80)]+[r({'B':1},{'A':i+101})for i in range(80)]
+              if case=='chain':
+                  seq=[r({str(i):1},{str(i+1):1})for i in range(160)]
+                  seq+=[r({str(i+1):1},{str(i):1})for i in reversed(range(160))]
+              a,b=(cls(seq,checks=())for cls in (old,new))
+              assert a.identify_equilibria()==b.identify_equilibria()
+              peak(case)
+              measured(case,lambda obj:obj.identify_equilibria(),loops=200 if len(seq)<5 else 1,n=6 if case=='chain'else 10)
+          print('DONE')
+          PY
+          git diff --exit-code HEAD -- chempy
