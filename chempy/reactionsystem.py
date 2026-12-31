@@ -890,16 +890,23 @@ class ReactionSystem(object):
 
         The pairs are sorted with respect to index (lowest first)
         """
-        eq = []
-        for ri1, rxn1 in enumerate(self.rxns):
-            for ri2, rxn2 in enumerate(self.rxns[ri1 + 1 :], ri1 + 1):
 
-                all_eq = rxn1.all_reac_stoich(self.substances) == rxn2.all_prod_stoich(
-                    self.substances
-                ) and rxn1.all_prod_stoich(self.substances) == rxn2.all_reac_stoich(
-                    self.substances
-                )
-                if all_eq:
-                    eq.append((ri1, ri2))
+        def sparse(stoich):
+            return {i: n for i, n in enumerate(stoich) if n != 0}
+
+        eq = []
+        later = defaultdict(list)
+        for i in reversed(range(len(self.rxns))):
+            rxn = self.rxns[i]
+            reac = sparse(rxn.all_reac_stoich(self.substances))
+            prod = sparse(rxn.all_prod_stoich(self.substances))
+            # Index by substance positions so coefficients need not be hashable.
+            # The last entry in a bucket is the nearest later reaction.
+            left, right = tuple(reac), tuple(prod)
+            for j, other_reac, other_prod in reversed(later.get((right, left), ())):
+                if reac == other_prod and prod == other_reac:
+                    eq.append((i, j))
                     break
+            later[left, right].append((i, reac, prod))
+        eq.reverse()
         return eq
