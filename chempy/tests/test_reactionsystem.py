@@ -362,6 +362,20 @@ def test_ReactionSystem__upper_conc_bounds__a_substance_no_composition():
     assert res == ref
 
 
+def test_identify_equilibria_first_reverse_match():
+    rsys = ReactionSystem(
+        [
+            Reaction({"A": 1}, {"B": 1}, 1, inact_reac={"A": 1}),
+            Reaction({"A": 1}, {"B": 1}, 2),
+            Reaction({"B": 1}, {"A": 1}, 3),
+            Reaction({"B": 1}, {"A": 2}, 4),
+            Reaction({"B": 1}, {"A": 2}, 5),
+            Reaction({"A": 2}, {"B": 1}, 6),
+        ]
+    )
+    assert rsys.identify_equilibria() == [(0, 3), (1, 2), (3, 5), (4, 5)]
+
+
 @requires(parsing_library)
 def test_ReactionSystem__identify_equilibria():
     rsys = ReactionSystem.from_string(
