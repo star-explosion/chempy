@@ -890,16 +890,27 @@ class ReactionSystem(object):
 
         The pairs are sorted with respect to index (lowest first)
         """
-        eq = []
-        for ri1, rxn1 in enumerate(self.rxns):
-            for ri2, rxn2 in enumerate(self.rxns[ri1 + 1 :], ri1 + 1):
 
-                all_eq = rxn1.all_reac_stoich(self.substances) == rxn2.all_prod_stoich(
-                    self.substances
-                ) and rxn1.all_prod_stoich(self.substances) == rxn2.all_reac_stoich(
-                    self.substances
-                )
-                if all_eq:
-                    eq.append((ri1, ri2))
+        def positions(stoich):
+            return tuple(i for i, n in enumerate(stoich) if n != 0)
+
+        eq = []
+        later = defaultdict(list)
+        for i in reversed(range(len(self.rxns))):
+            rxn = self.rxns[i]
+            reac = rxn.all_reac_stoich(self.substances)
+            prod = rxn.all_prod_stoich(self.substances)
+            # Index by substance positions so coefficients need not be hashable.
+            # Check the nearest later candidates first, including exact amounts.
+            left, right = positions(reac), positions(prod)
+            for j in reversed(later.get((right, left), ())):
+                other = self.rxns[j]
+                if (
+                    reac == other.all_prod_stoich(self.substances)
+                    and prod == other.all_reac_stoich(self.substances)
+                ):
+                    eq.append((i, j))
                     break
+            later[left, right].append(i)
+        eq.reverse()
         return eq
